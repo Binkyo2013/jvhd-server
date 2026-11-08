@@ -8,7 +8,7 @@ const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
 
-// ---- Configuration ----------------------------------------------------------
+// ---- Configuration ---------------------------------------------------------
 const PORT = parseInt(process.env.PORT || '8787', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';

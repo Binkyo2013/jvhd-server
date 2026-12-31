@@ -122,23 +122,23 @@ test('static allowlist parsing distinguishes valid arrays from invalid configura
     assert.equal(internals.parseStaticAllowlist('not-json'), null);
 });
 
-test('username digest is case-insensitive and GitLab fetch rejects non-canonical sources', async () => {
+test('username digest is case-insensitive and auth data fetch rejects non-canonical sources', async () => {
     assert.equal(internals.usernameDigest('vIp11', 'salt'), internals.usernameDigest('VIP11', 'salt'));
     const originalGet = https.get;
     let requestCount = 0;
     https.get = function () { requestCount += 1; throw new Error('network request should not be made'); };
     try {
         const error = await new Promise((resolve) => {
-            internals.fetchGitLabText('https://evil.example/Member.txt', 1024, (err) => resolve(err));
+            internals.fetchAuthDataText('https://evil.example/Member.txt', 1024, (err) => resolve(err));
         });
-        assert.match(error.message, /outside the canonical JVHD project/);
+        assert.match(error.message, /outside the canonical JVHD mirror/);
         assert.equal(requestCount, 0);
     } finally {
         https.get = originalGet;
     }
 });
 
-test('GitLab raw-file API accepts only the canonical project file and main ref', async () => {
+test('auth data fetch accepts only the canonical GitHub mirror files', async () => {
     const originalGet = https.get;
     const requested = [];
     https.get = function (url, options, callback) {
@@ -158,8 +158,8 @@ test('GitLab raw-file API accepts only the canonical project file and main ref',
     };
     try {
         const body = await new Promise((resolve, reject) => {
-            internals.fetchGitLabText(
-                'https://gitlab.com/api/v4/projects/binmedia-group%2Fjvhd-sever2/repository/files/Member.txt/raw?ref=main',
+            internals.fetchAuthDataText(
+                'https://raw.githubusercontent.com/Binkyo2013/jvhd-server/main/auth-data/Member.txt',
                 1024,
                 (error, value) => error ? reject(error) : resolve(value)
             );
@@ -167,19 +167,19 @@ test('GitLab raw-file API accepts only the canonical project file and main ref',
         assert.equal(body, '["MemberOne"]');
         assert.equal(requested.length, 1);
         const rejected = await new Promise(resolve => {
-            internals.fetchGitLabText(
-                'https://gitlab.com/api/v4/projects/other%2Fproject/repository/files/Member.txt/raw?ref=main',
+            internals.fetchAuthDataText(
+                'https://raw.githubusercontent.com/other/repo/main/auth-data/Member.txt',
                 1024,
                 error => resolve(error)
             );
         });
-        assert.match(rejected.message, /outside the canonical JVHD project/);
+        assert.match(rejected.message, /outside the canonical JVHD mirror/);
         assert.equal(requested.length, 1, 'noncanonical source must not reach the network');
     } finally {
         https.get = originalGet;
     }
 });
-test('allowlist refresh uses recently validated cache during GitLab rate limiting, then fails closed after grace period', async () => {
+test('allowlist refresh uses recently validated cache during upstream rate limiting, then fails closed after grace period', async () => {
     const memberCache = internals.memberCacheRef();
     const hash4Cache = internals.hash4CacheRef();
     const saltCache = internals.saltCacheRef();

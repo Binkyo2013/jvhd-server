@@ -78,7 +78,7 @@ function verifySig(keyObj, dataBuf, sigB64) {
 //   1. Follow 1drv.ms redirect → extract resid/redeem from redirect URL
 //   2. Construct download URL (onedrive.live.com/download?resid=...&authkey=...)
 //   3. Fetch actual file content (not HTML web viewer)
-//   4. Fallback to api.onedrive.com endpoint
+//   4. Fallback to the SPO API, then the legacy OneDrive API if needed
 // Both methods reject HTML responses and only accept file content.
 
 var _odCookies = {}; // domain → { name → value }
@@ -115,6 +115,58 @@ function _odSanitizeUrl(rawUrl) {
     } catch (e) { return '***'; }
 }
 
+function _odValidateRedirectUrl(rawUrl) {
+    var u;
+    try { u = new URL(String(rawUrl)); }
+    catch (e) { throw new Error('[onedrive] invalid redirect URL'); }
+    var host = u.hostname.toLowerCase();
+    var allowed = host === '1drv.ms' || host === 'onedrive.live.com' ||
+        host === 'api.onedrive.com' || host.endsWith('.live.com') ||
+        host.endsWith('.sharepoint.com') || host.endsWith('.sharepoint-df.com') ||
+        host.endsWith('.microsoftpersonalcontent.com') || host.endsWith('.1drv.com');
+    if (u.protocol !== 'https:' || u.username || u.password || u.port || !allowed) {
+        throw new Error('[onedrive] redirect target host is not allowed: ' + host);
+    }
+    return u;
+}
+
+// Shared input URLs must be OneDrive share links. Reject unrelated hosts
+// before making a request or passing the URL to the OneDrive API fallback.
+function _odValidateShareUrl(rawUrl) {
+    var u = _odValidateRedirectUrl(rawUrl);
+    var host = u.hostname.toLowerCase();
+    var allowed = host === '1drv.ms' || host === 'onedrive.live.com' ||
+        host.endsWith('.sharepoint.com') || host.endsWith('.sharepoint-df.com');
+    if (!allowed) throw new Error('[onedrive] share URL host is not allowed: ' + host);
+    return u;
+}
+
+function _odErrorSummary(err) {
+    var message = err && err.message ? err.message : String(err || 'unknown error');
+    return message.replace(/https?:\/\/\S+/gi, '[url]').slice(0, 240);
+}
+
+function _odCombinedFetchError(primaryError, fallbackError) {
+    return new Error('OneDrive primary failed: ' + _odErrorSummary(primaryError) +
+        '; fallback failed: ' + _odErrorSummary(fallbackError));
+}
+
+function _odConfiguredHost(rawUrl) {
+    try { return new URL(String(rawUrl)).hostname.toLowerCase(); }
+    catch (e) { return null; }
+}
+
+function _odParseStaticAllowlist(rawValue) {
+    if (!rawValue) return null;
+    try {
+        var data = JSON.parse(rawValue);
+        if (!Array.isArray(data)) return null;
+        return new Set(data.filter(function (x) {
+            return typeof x === 'string' && CRYPTO_HASH_RE.test(x);
+        }));
+    } catch (e) { return null; }
+}
+
 // Detect if response is HTML (OneDrive web viewer, not file content)
 function _odIsHtml(body, contentType) {
     if (contentType && contentType.toLowerCase().indexOf('text/html') !== -1) return true;
@@ -145,7 +197,7 @@ function _odExtractIds(redirectUrl) {
         var u = new URL(redirectUrl);
         var cid = u.searchParams.get('cid');
         if (!cid) {
-            var m = u.pathname.match(/\/personal\/([A-F0-9]+)\//i);
+            var m = u.pathname.match(/\/(?:personal|t\/c)\/([A-F0-9]+)\//i);
             if (m) cid = m[1];
         }
         return { cid: cid };
@@ -163,13 +215,18 @@ function _odBuildSpoApiUrl(shareUrl, redirectUrl) {
 }
 
 function fetchOneDriveText(shareUrl, maxSize, cb) {
+    try {
+        _odValidateShareUrl(shareUrl);
+    } catch (e) {
+        return cb(e);
+    }
     // Primary: follow redirects → extract download URL → fetch file
     _odFetchDirect(shareUrl, maxSize, function (err, body) {
         if (!err) return cb(null, body);
         // Fallback: api.onedrive.com endpoint
         _odFetchApi(shareUrl, maxSize, function (err2, body2) {
             if (!err2) return cb(null, body2);
-            cb(err); // return primary error
+            cb(_odCombinedFetchError(err, err2));
         });
     });
 }
@@ -185,7 +242,7 @@ function _odFetchDirect(shareUrl, maxSize, cb) {
         var finish = function (e, b) { if (!done) { done = true; cb(e, b); } };
 
         try {
-            var u = new URL(url);
+            var u = _odValidateRedirectUrl(url);
             var host = u.hostname;
 
             var headers = {
@@ -213,7 +270,10 @@ function _odFetchDirect(shareUrl, maxSize, cb) {
                 if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                     if (++redirects > MAX_REDIRECTS) return finish(new Error('OneDrive qua nhieu redirect'));
                     var next;
-                    try { next = new URL(res.headers.location, base || url).toString(); } catch (e) { next = res.headers.location; }
+                    try { next = new URL(res.headers.location, base || url).toString(); }
+                    catch (e) { return finish(new Error('[onedrive] invalid redirect URL')); }
+                    try { _odValidateRedirectUrl(next); }
+                    catch (e) { return finish(e); }
                     // Save first redirect (contains resid/redeem for download URL)
                     if (!firstRedirectUrl) firstRedirectUrl = next;
                     console.log('[onedrive] redirect ' + res.statusCode + ' → ' + _odSanitizeUrl(next));
@@ -251,7 +311,7 @@ function _odFetchDirect(shareUrl, maxSize, cb) {
                             _odFetchFile(spoApi, maxSize, function (err1, body1) {
                                 if (!err1) return finish(null, body1);
                                 // Strategy 2: standard download URL (resid + authkey)
- var dlUrl = _odBuildDownloadUrl(firstRedirectUrl);
+                                var dlUrl = _odBuildDownloadUrl(firstRedirectUrl);
                                 if (dlUrl) {
                                     console.log('[onedrive] → trying standard download URL...');
                                     _odFetchFile(dlUrl, maxSize, finish);
@@ -295,7 +355,7 @@ function _odFetchFile(url, maxSize, cb) {
         var finish = function (e, b) { if (!done) { done = true; cb(e, b); } };
 
         try {
-            var u = new URL(targetUrl);
+            var u = _odValidateRedirectUrl(targetUrl);
             var host = u.hostname;
 
             var headers = {
@@ -320,7 +380,10 @@ function _odFetchFile(url, maxSize, cb) {
                 if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                     if (++redirects > MAX_REDIRECTS) return finish(new Error('qua nhieu redirect'));
                     var next;
-                    try { next = new URL(res.headers.location, targetUrl).toString(); } catch (e) { next = res.headers.location; }
+                    try { next = new URL(res.headers.location, targetUrl).toString(); }
+                    catch (e) { return finish(new Error('[onedrive-dl] invalid redirect URL')); }
+                    try { _odValidateRedirectUrl(next); }
+                    catch (e) { return finish(e); }
                     console.log('[onedrive-dl] redirect → ' + _odSanitizeUrl(next));
                     res.resume();
                     go(next);
@@ -355,9 +418,10 @@ function _odFetchFile(url, maxSize, cb) {
     go(url);
 }
 
-// Fallback: api.onedrive.com endpoint (no browser headers, no cookies)
-// Returns 302 → CDN URL with actual file content (or 401 if not authorized).
-function _odFetchApi(shareUrl, maxSize, cb) {
+// Last-resort compatibility fallback: legacy api.onedrive.com endpoint.
+function _odFetchLegacyApi(shareUrl, maxSize, cb) {
+    var redirects = 0;
+    var MAX_REDIRECTS = 10;
     var encoded = Buffer.from(shareUrl).toString('base64')
         .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     var apiUrl = 'https://api.onedrive.com/v1.0/shares/u!' + encoded + '/root/content';
@@ -369,6 +433,7 @@ function _odFetchApi(shareUrl, maxSize, cb) {
 
     function doFetch(targetUrl, isRedirect) {
         try {
+            _odValidateRedirectUrl(targetUrl);
             var req = https.get(targetUrl, {
                 headers: { 'User-Agent': 'jvhd-auth/2.0', 'Accept': '*/*' },
             }, function (res) {
@@ -376,7 +441,14 @@ function _odFetchApi(shareUrl, maxSize, cb) {
                 console.log('[onedrive-api] ← HTTP ' + res.statusCode + ' ct=' + ct + (isRedirect ? ' (redirect)' : ''));
 
                 if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                    var next = res.headers.location;
+                    if (++redirects > MAX_REDIRECTS) {
+                        return finish(new Error('[onedrive-api] too many redirects'));
+                    }
+                    var next;
+                    try { next = new URL(res.headers.location, targetUrl).toString(); }
+                    catch (e) { return finish(new Error('[onedrive-api] invalid redirect URL')); }
+                    try { _odValidateRedirectUrl(next); }
+                    catch (e) { return finish(e); }
                     console.log('[onedrive-api] redirect → ' + _odSanitizeUrl(next));
                     res.resume();
                     doFetch(next, true);
@@ -409,6 +481,23 @@ function _odFetchApi(shareUrl, maxSize, cb) {
     }
 
     doFetch(apiUrl, false);
+}
+
+// Preferred fallback: call the same SharePoint/OneDrive API used by the
+// successful direct-download HTML-viewer path. Short links with /t/c/{cid}/
+// contain enough information to build this URL even when the first request
+// fails before returning a redirect.
+function _odFetchApi(shareUrl, maxSize, cb) {
+    var spoApi = _odBuildSpoApiUrl(shareUrl, shareUrl);
+    if (!spoApi) return _odFetchLegacyApi(shareUrl, maxSize, cb);
+    console.log('[onedrive-api] trying SPO API fallback...');
+    _odFetchFile(spoApi, maxSize, function (err, body) {
+        if (!err) return cb(null, body);
+        _odFetchLegacyApi(shareUrl, maxSize, function (legacyError, legacyBody) {
+            if (!legacyError) return cb(null, legacyBody);
+            cb(_odCombinedFetchError(err, legacyError));
+        });
+    });
 }
 
 // ---- HTTPS fetch utility (Promise-based) ------------------------------------
@@ -591,6 +680,16 @@ var memberCache = { data: null, loadedAt: 0, ok: false, error: null };
 var hash4Cache = { list: new Set(), loadedAt: 0, ok: false, error: null };
 var targeturlCache = { data: null, loadedAt: 0, ok: false, error: null };
 
+function getReadiness() {
+    var dataSourcesReady = memberCache.ok && hash4Cache.ok && targeturlCache.ok;
+    var staticAllowlistReady = _odParseStaticAllowlist(ALLOWLIST_STATIC) !== null;
+    return {
+        bindingReady: bindingState.ready,
+        dataSourcesReady: dataSourcesReady,
+        authReady: bindingState.ready && (hash4Cache.ok || staticAllowlistReady),
+    };
+}
+
 // ---- binding store ----------------------------------------------------------
 var bindings = {}; // { [hash64]: { k: '<b64 65B>', at: <ms> } }
 var bindingSha = null; // current SHA of Binding.txt on GitHub (needed for PUT)
@@ -754,14 +853,9 @@ function fetchAllowlist(cb) {
     var now = Date.now();
 
     if (ALLOWLIST_STATIC) {
-        try {
-            var staticSet = new Set(JSON.parse(ALLOWLIST_STATIC).filter(function (x) {
-                return typeof x === 'string' && CRYPTO_HASH_RE.test(x);
-            }));
-            return cb({ list: staticSet, ok: true });
-        } catch (e) {
-            return cb({ list: new Set(), ok: false });
-        }
+        var staticSet = _odParseStaticAllowlist(ALLOWLIST_STATIC);
+        if (staticSet) return cb({ list: staticSet, ok: true });
+        return cb({ list: new Set(), ok: false });
     }
 
     if (hash4Cache.ok && (now - hash4Cache.loadedAt < ONEDRIVE_TTL_MS)) {
@@ -779,12 +873,14 @@ function fetchAllowlist(cb) {
                     hash4Cache = { list: set, loadedAt: now, ok: true, error: null };
                     return cb({ list: set, ok: true });
                 }
+                err = new Error('Hash4.txt khong phai JSON array');
             } catch (e) { /* fall through to stale cache */ }
         }
         if (hash4Cache.ok) {
             console.error('[hash4] refresh that bai, dung cache cu');
             return cb({ list: hash4Cache.list, ok: true });
         }
+        hash4Cache.error = err ? err.message : 'Hash4.txt parse failed';
         if (err) console.error('[hash4] fetch loi:', err.message);
         cb({ list: new Set(), ok: false });
     });
@@ -922,7 +1018,8 @@ function handleStart(req, res, body) {
         return send(res, 503, { status: 'unavailable' });
     }
     fetchAllowlist(function (al) {
-        if (!al.ok || !al.list.has(h)) return send(res, 200, { status: 'unknown' });
+        if (!al.ok) return send(res, 503, { status: 'unavailable', reason: 'allowlist_unavailable' });
+        if (!al.list.has(h)) return send(res, 200, { status: 'unknown' });
         if (bindings[h]) {
             return send(res, 200, {
                 status: 'challenge',
@@ -1071,18 +1168,21 @@ var server = http.createServer(function (req, res) {
         return res.end();
     }
     if (req.method === 'GET' && url.pathname === '/health') {
+        var readiness = getReadiness();
         return send(res, bindingState.ready ? 200 : 503, {
             ok: bindingState.ready,
-            bindingReady: bindingState.ready,
+            bindingReady: readiness.bindingReady,
+            dataSourcesReady: readiness.dataSourcesReady,
+            authReady: readiness.authReady,
             bindings: Object.keys(bindings).length,
             bindingSource: bindingState.source,
             bindingLoadedAt: bindingState.loadedAt,
             bindingSavedAt: bindingState.savedAt,
             bindingError: bindingState.error,
             onedrive: {
-                member:    { ok: memberCache.ok,    count: memberCache.data    ? memberCache.data.length : 0, error: memberCache.error },
-                hash4:     { ok: hash4Cache.ok,     count: hash4Cache.list.size, error: hash4Cache.error },
-                targeturl: { ok: targeturlCache.ok, error: targeturlCache.error },
+                member:    { ok: memberCache.ok,    host: _odConfiguredHost(ONEDRIVE_MEMBER_URL), count: memberCache.data    ? memberCache.data.length : 0, error: memberCache.error },
+                hash4:     { ok: hash4Cache.ok,     host: _odConfiguredHost(ONEDRIVE_HASH4_URL), count: hash4Cache.list.size, error: hash4Cache.error },
+                targeturl: { ok: targeturlCache.ok, host: _odConfiguredHost(ONEDRIVE_TARGETURL_URL), error: targeturlCache.error },
             },
         });
     }
@@ -1171,5 +1271,14 @@ module.exports = {
         hash4CacheRef: function () { return hash4Cache; },
         targeturlCacheRef: function () { return targeturlCache; },
         normalizeBindings: normalizeBindings,
+        validateShareUrl: _odValidateShareUrl,
+        validateRedirectUrl: _odValidateRedirectUrl,
+        combinedFetchError: _odCombinedFetchError,
+        parseStaticAllowlist: _odParseStaticAllowlist,
+        getReadiness: getReadiness,
+        fetchOneDriveText: fetchOneDriveText,
+        fetchDirect: _odFetchDirect,
+        fetchFile: _odFetchFile,
+        fetchApi: _odFetchApi,
     },
 };

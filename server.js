@@ -34,6 +34,9 @@ var GITHUB_MAX_CONFLICT_RETRIES = 3;
 
 // ---- Other config -----------------------------------------------------------
 var ONEDRIVE_TTL_MS = parseInt(process.env.ONEDRIVE_TTL_MS || '60000', 10);
+// Keep a recently validated allowlist available during transient GitLab 429/5xx.
+// Fail closed after this bounded grace period so revoked accounts are not accepted indefinitely.
+var AUTH_ALLOWLIST_STALE_MAX_MS = parseInt(process.env.AUTH_ALLOWLIST_STALE_MAX_MS || String(15 * 60 * 1000), 10);
 var ALLOWLIST_STATIC = process.env.ALLOWLIST_STATIC || '';
 
 // Canonical authentication data is maintained in the JVHD GitLab repository.
@@ -980,8 +983,18 @@ function fetchAllowlist(cb) {
                 err = new Error('Hash4.txt khong phai JSON array');
             } catch (e) { /* fall through to stale cache */ }
         }
-        if (hash4Cache.ok) console.error('[hash4] GitLab refresh failed; cached allowlist retained');
-        hash4Cache.error = err ? err.message : 'Hash4.txt parse failed';
+        var refreshError = err ? err.message : 'Hash4.txt parse failed';
+        // GitLab may rate-limit Render's egress (HTTP 429). The startup cache
+        // was already checked against Member.txt + Salt.txt; continue using it
+        // for a bounded grace period instead of turning every login into HTTP 503.
+        if (hash4Cache.ok && hasConsistentAuthData() &&
+            Number.isFinite(hash4Cache.loadedAt) && hash4Cache.loadedAt > 0 &&
+            now - hash4Cache.loadedAt <= AUTH_ALLOWLIST_STALE_MAX_MS) {
+            hash4Cache.error = refreshError;
+            console.error('[hash4] GitLab refresh failed; using recently validated cache:', refreshError);
+            return cb({ list: hash4Cache.list, ok: true });
+        }
+        hash4Cache.error = refreshError;
         if (err) console.error('[hash4] fetch loi:', err.message);
         cb({ list: new Set(), ok: false });
     });
@@ -1378,7 +1391,9 @@ module.exports = {
         saltCacheRef: function () { return saltCache; },
         usernameDigest: usernameDigest,
         fetchGitLabText: fetchGitLabText,
+        fetchAllowlist: fetchAllowlist,
         authDataConsistent: function () { return authDataConsistent; },
+        authAllowlistStaleMaxMs: AUTH_ALLOWLIST_STALE_MAX_MS,
         normalizeBindings: normalizeBindings,
         validateShareUrl: _odValidateShareUrl,
         validateRedirectUrl: _odValidateRedirectUrl,

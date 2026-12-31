@@ -138,6 +138,47 @@ test('username digest is case-insensitive and GitLab fetch rejects non-canonical
     }
 });
 
+test('allowlist refresh uses recently validated cache during GitLab rate limiting, then fails closed after grace period', async () => {
+    const memberCache = internals.memberCacheRef();
+    const hash4Cache = internals.hash4CacheRef();
+    const saltCache = internals.saltCacheRef();
+    const username = 'CacheFallbackUser';
+    const salt = 'cache-test-salt';
+    const hash = internals.usernameDigest(username, salt);
+    const saved = {
+        member: { ...memberCache },
+        hash4: { ...hash4Cache, list: new Set(hash4Cache.list) },
+        salt: { ...saltCache },
+    };
+    const originalGet = https.get;
+    try {
+        memberCache.data = [username]; memberCache.ok = true; memberCache.error = null;
+        saltCache.value = salt; saltCache.ok = true; saltCache.error = null;
+        hash4Cache.list = new Set([hash]); hash4Cache.ok = true;
+        hash4Cache.loadedAt = Date.now() - 120000; hash4Cache.error = null;
+        https.get = function (url, options, callback) {
+            const request = new EventEmitter();
+            request.setTimeout = function () {};
+            request.destroy = function (error) { if (error) process.nextTick(() => request.emit('error', error)); };
+            process.nextTick(() => callback({ statusCode: 429, headers: {}, resume: function () {} }));
+            return request;
+        };
+        const recent = await new Promise(resolve => internals.fetchAllowlist(resolve));
+        assert.equal(recent.ok, true);
+        assert.equal(recent.list.has(hash), true);
+        assert.match(hash4Cache.error, /HTTP 429/);
+
+        hash4Cache.loadedAt = Date.now() - internals.authAllowlistStaleMaxMs - 1;
+        const expired = await new Promise(resolve => internals.fetchAllowlist(resolve));
+        assert.equal(expired.ok, false, 'expired cache must fail closed');
+        assert.equal(expired.list.size, 0);
+    } finally {
+        https.get = originalGet;
+        Object.assign(memberCache, saved.member);
+        Object.assign(hash4Cache, saved.hash4);
+        Object.assign(saltCache, saved.salt);
+    }
+});
 test('valid ALLOWLIST_STATIC keeps auth ready and serves its hash without Hash4 cache', () => {
     const script = String.raw`
         (async () => {

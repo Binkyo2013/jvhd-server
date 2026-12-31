@@ -2,7 +2,7 @@
 // ============================================================================
 // JVHD AUTH SERVER — Device Binding + Challenge/Response (Yc11)
 // Binding persistence: GitHub Private Repository (Contents API)
-// Member/Hash4/TargetUrl: OneDrive READ ONLY
+// Member/Hash4/Salt: GitHub mirror (read only); TargetUrl: OneDrive (read only)
 // ============================================================================
 const http = require('http');
 const https = require('https');
@@ -13,11 +13,7 @@ const PORT = parseInt(process.env.PORT || '8787', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 
-// ---- OneDrive share URLs (Member, Hash4, TargetUrl — READ ONLY) -------------
-const ONEDRIVE_MEMBER_URL = process.env.ONEDRIVE_MEMBER_URL ||
-    'https://1drv.ms/t/c/3d6a4ca52f4e4e18/IQBDC0QATqfRR4ROzrev8HbZAYl9Ie1vzNapxj7CTMPX08g?e=coaE1V';
-const ONEDRIVE_HASH4_URL = process.env.ONEDRIVE_HASH4_URL ||
-    'https://1drv.ms/t/c/3d6a4ca52f4e4e18/IQDDyKOWH_aLS40GJvPdPhK9AWjPGlotl_cqrjuD8fBGHtY?e=Sbe5u2';
+// ---- OneDrive share URL (TargetUrl — READ ONLY) -----------------------------
 const ONEDRIVE_TARGETURL_URL = process.env.ONEDRIVE_TARGETURL_URL ||
     'https://1drv.ms/t/c/3d6a4ca52f4e4e18/IQBzWVFIXQRfRY5w1af6pNjxAYwIHtGQEk_OX2EV-_i_XRw?e=K8wJkD';
 
@@ -34,7 +30,7 @@ var GITHUB_MAX_CONFLICT_RETRIES = 3;
 
 // ---- Other config -----------------------------------------------------------
 var ONEDRIVE_TTL_MS = parseInt(process.env.ONEDRIVE_TTL_MS || '60000', 10);
-// Keep a recently validated allowlist available during transient GitLab 429/5xx.
+// Keep a recently validated allowlist available during transient mirror 429/5xx.
 // Fail closed after this bounded grace period so revoked accounts are not accepted indefinitely.
 var AUTH_ALLOWLIST_STALE_MAX_MS = parseInt(process.env.AUTH_ALLOWLIST_STALE_MAX_MS || String(15 * 60 * 1000), 10);
 var ALLOWLIST_STATIC = process.env.ALLOWLIST_STATIC || '';
@@ -42,11 +38,11 @@ var ALLOWLIST_STATIC = process.env.ALLOWLIST_STATIC || '';
 // Canonical authentication data is maintained in GitLab and mirrored here.
 // Render egress is rate-limited by GitLab, so the service reads this public mirror.
 // Update these three mirror files from GitLab when the canonical account data changes.
-var AUTH_MEMBER_URL = process.env.AUTH_MEMBER_URL || process.env.GITLAB_MEMBER_URL ||
+var AUTH_MEMBER_URL = process.env.AUTH_MEMBER_URL ||
     'https://raw.githubusercontent.com/Binkyo2013/jvhd-server/main/auth-data/Member.txt';
-var AUTH_HASH4_URL = process.env.AUTH_HASH4_URL || process.env.GITLAB_HASH4_URL ||
+var AUTH_HASH4_URL = process.env.AUTH_HASH4_URL ||
     'https://raw.githubusercontent.com/Binkyo2013/jvhd-server/main/auth-data/Hash4.txt';
-var AUTH_SALT_URL = process.env.AUTH_SALT_URL || process.env.GITLAB_SALT_URL ||
+var AUTH_SALT_URL = process.env.AUTH_SALT_URL ||
     'https://raw.githubusercontent.com/Binkyo2013/jvhd-server/main/auth-data/Salt.txt';
 
 var CHALLENGE_TTL_MS = parseInt(process.env.CHALLENGE_TTL_MS || '120000', 10);
@@ -875,7 +871,7 @@ async function loadAllAtStartup() {
         throw lastBindingError || new Error('Khong nap duoc Binding.txt tu GitHub');
     }
 
-    // 2. Load canonical Hash4.txt from GitLab (critical for username auth).
+    // 2. Load the mirrored canonical Hash4.txt (critical for username auth).
     try {
         var h4text = await new Promise(function (resolve, reject) {
             fetchAuthDataText(AUTH_HASH4_URL, REMOTE_MAX_BODY, function (err, body) {
@@ -894,7 +890,7 @@ async function loadAllAtStartup() {
         console.error('[hash4] mirror Hash4.txt → ERROR:', e.message);
     }
 
-    // 3. Load canonical Member.txt and Salt.txt from GitLab.
+    // 3. Load the mirrored canonical Member.txt and Salt.txt.
     try {
         var mtext = await new Promise(function (resolve, reject) {
             fetchAuthDataText(AUTH_MEMBER_URL, REMOTE_MAX_BODY, function (err, body) {
@@ -984,9 +980,8 @@ function fetchAllowlist(cb) {
             } catch (e) { /* fall through to stale cache */ }
         }
         var refreshError = err ? err.message : 'Hash4.txt parse failed';
-        // GitLab may rate-limit Render's egress (HTTP 429). The startup cache
-        // was already checked against Member.txt + Salt.txt; continue using it
-        // for a bounded grace period instead of turning every login into HTTP 503.
+        // The startup cache was already checked against Member.txt + Salt.txt;
+        // continue using it for a bounded grace period during mirror outages.
         if (hash4Cache.ok && hasConsistentAuthData() &&
             Number.isFinite(hash4Cache.loadedAt) && hash4Cache.loadedAt > 0 &&
             now - hash4Cache.loadedAt <= AUTH_ALLOWLIST_STALE_MAX_MS) {

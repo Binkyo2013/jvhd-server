@@ -138,6 +138,47 @@ test('username digest is case-insensitive and GitLab fetch rejects non-canonical
     }
 });
 
+test('GitLab raw-file API accepts only the canonical project file and main ref', async () => {
+    const originalGet = https.get;
+    const requested = [];
+    https.get = function (url, options, callback) {
+        requested.push(String(url));
+        const request = new EventEmitter();
+        request.setTimeout = function () {};
+        request.destroy = function (error) { if (error) process.nextTick(() => request.emit('error', error)); };
+        const response = new EventEmitter();
+        response.statusCode = 200;
+        response.headers = { 'content-type': 'text/plain' };
+        process.nextTick(() => {
+            callback(response);
+            response.emit('data', Buffer.from('["MemberOne"]'));
+            response.emit('end');
+        });
+        return request;
+    };
+    try {
+        const body = await new Promise((resolve, reject) => {
+            internals.fetchGitLabText(
+                'https://gitlab.com/api/v4/projects/binmedia-group%2Fjvhd-sever2/repository/files/Member.txt/raw?ref=main',
+                1024,
+                (error, value) => error ? reject(error) : resolve(value)
+            );
+        });
+        assert.equal(body, '["MemberOne"]');
+        assert.equal(requested.length, 1);
+        const rejected = await new Promise(resolve => {
+            internals.fetchGitLabText(
+                'https://gitlab.com/api/v4/projects/other%2Fproject/repository/files/Member.txt/raw?ref=main',
+                1024,
+                error => resolve(error)
+            );
+        });
+        assert.match(rejected.message, /outside the canonical JVHD project/);
+        assert.equal(requested.length, 1, 'noncanonical source must not reach the network');
+    } finally {
+        https.get = originalGet;
+    }
+});
 test('allowlist refresh uses recently validated cache during GitLab rate limiting, then fails closed after grace period', async () => {
     const memberCache = internals.memberCacheRef();
     const hash4Cache = internals.hash4CacheRef();

@@ -43,11 +43,11 @@ var ALLOWLIST_STATIC = process.env.ALLOWLIST_STATIC || '';
 // Do not use the legacy OneDrive shares for Member/Hash4: those copies can lag
 // behind the current member list and silently reject valid Android usernames.
 var GITLAB_MEMBER_URL = process.env.GITLAB_MEMBER_URL ||
-    'https://gitlab.com/binmedia-group/jvhd-sever2/-/raw/main/Member.txt';
+    'https://gitlab.com/api/v4/projects/binmedia-group%2Fjvhd-sever2/repository/files/Member.txt/raw?ref=main';
 var GITLAB_HASH4_URL = process.env.GITLAB_HASH4_URL ||
-    'https://gitlab.com/binmedia-group/jvhd-sever2/-/raw/main/Hash4.txt';
+    'https://gitlab.com/api/v4/projects/binmedia-group%2Fjvhd-sever2/repository/files/Hash4.txt/raw?ref=main';
 var GITLAB_SALT_URL = process.env.GITLAB_SALT_URL ||
-    'https://gitlab.com/binmedia-group/jvhd-sever2/-/raw/main/Salt.txt';
+    'https://gitlab.com/api/v4/projects/binmedia-group%2Fjvhd-sever2/repository/files/Salt.txt/raw?ref=main';
 
 var CHALLENGE_TTL_MS = parseInt(process.env.CHALLENGE_TTL_MS || '120000', 10);
 var MAX_BODY = parseInt(process.env.MAX_BODY || '16384', 10);
@@ -91,7 +91,7 @@ function usernameDigest(username, salt) {
         .digest('hex');
 }
 
-// Fetch only the three canonical raw files from this exact GitLab project.
+// Fetch only the three canonical files from this exact GitLab project via its raw-file API.
 // Redirects are accepted only when they remain on gitlab.com and in-project.
 function fetchGitLabText(rawUrl, maxSize, cb) {
     var redirects = 0;
@@ -99,9 +99,11 @@ function fetchGitLabText(rawUrl, maxSize, cb) {
         var u;
         try { u = new URL(target); }
         catch (e) { return cb(new Error('[gitlab] invalid URL')); }
+        var rawPathAllowed = /^\/binmedia-group\/jvhd-sever2\/-\/raw\/main\/(Member|Hash4|Salt)\.txt$/.test(u.pathname);
+        var apiPathAllowed = /^\/api\/v4\/projects\/binmedia-group%2Fjvhd-sever2\/repository\/files\/(Member|Hash4|Salt)\.txt\/raw$/.test(u.pathname) &&
+            u.searchParams.get('ref') === 'main';
         if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'gitlab.com' ||
-            u.username || u.password || u.port ||
-            !/^\/binmedia-group\/jvhd-sever2\/-\/raw\/main\/(Member|Hash4|Salt)\.txt$/.test(u.pathname)) {
+            u.username || u.password || u.port || !(rawPathAllowed || apiPathAllowed)) {
             return cb(new Error('[gitlab] source URL is outside the canonical JVHD project'));
         }
         var req;

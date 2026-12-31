@@ -36,6 +36,16 @@ var GITHUB_MAX_CONFLICT_RETRIES = 3;
 var ONEDRIVE_TTL_MS = parseInt(process.env.ONEDRIVE_TTL_MS || '60000', 10);
 var ALLOWLIST_STATIC = process.env.ALLOWLIST_STATIC || '';
 
+// Canonical authentication data is maintained in the JVHD GitLab repository.
+// Do not use the legacy OneDrive shares for Member/Hash4: those copies can lag
+// behind the current member list and silently reject valid Android usernames.
+var GITLAB_MEMBER_URL = process.env.GITLAB_MEMBER_URL ||
+    'https://gitlab.com/binmedia-group/jvhd-sever2/-/raw/main/Member.txt';
+var GITLAB_HASH4_URL = process.env.GITLAB_HASH4_URL ||
+    'https://gitlab.com/binmedia-group/jvhd-sever2/-/raw/main/Hash4.txt';
+var GITLAB_SALT_URL = process.env.GITLAB_SALT_URL ||
+    'https://gitlab.com/binmedia-group/jvhd-sever2/-/raw/main/Salt.txt';
+
 var CHALLENGE_TTL_MS = parseInt(process.env.CHALLENGE_TTL_MS || '120000', 10);
 var MAX_BODY = parseInt(process.env.MAX_BODY || '16384', 10);
 var REMOTE_MAX_BODY = parseInt(process.env.REMOTE_MAX_BODY || String(MAX_BODY * 100), 10);
@@ -70,6 +80,61 @@ function verifySig(keyObj, dataBuf, sigB64) {
     } catch (e) {
         return false;
     }
+}
+
+function usernameDigest(username, salt) {
+    return crypto.createHash('sha256')
+        .update(String(username).toLowerCase() + String(salt), 'utf8')
+        .digest('hex');
+}
+
+// Fetch only the three canonical raw files from this exact GitLab project.
+// Redirects are accepted only when they remain on gitlab.com and in-project.
+function fetchGitLabText(rawUrl, maxSize, cb) {
+    var redirects = 0;
+    function go(target) {
+        var u;
+        try { u = new URL(target); }
+        catch (e) { return cb(new Error('[gitlab] invalid URL')); }
+        if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'gitlab.com' ||
+            u.username || u.password || u.port ||
+            !/^\/binmedia-group\/jvhd-sever2\/-\/raw\/main\/(Member|Hash4|Salt)\.txt$/.test(u.pathname)) {
+            return cb(new Error('[gitlab] source URL is outside the canonical JVHD project'));
+        }
+        var req;
+        try {
+            req = https.get(u, { headers: { 'User-Agent': 'jvhd-auth/2.0', 'Accept': 'text/plain' } }, function (res) {
+                if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                    res.resume();
+                    if (++redirects > 5) return cb(new Error('[gitlab] too many redirects'));
+                    var next;
+                    try { next = new URL(res.headers.location, u).toString(); }
+                    catch (e) { return cb(new Error('[gitlab] invalid redirect')); }
+                    return go(next);
+                }
+                if (res.statusCode < 200 || res.statusCode >= 300) {
+                    res.resume();
+                    return cb(new Error('[gitlab] GET failed: HTTP ' + res.statusCode));
+                }
+                var body = ''; var size = 0; var done = false;
+                function finish(err, value) { if (done) return; done = true; cb(err, value); }
+                res.on('data', function (chunk) {
+                    size += chunk.length;
+                    if (size > (maxSize || REMOTE_MAX_BODY)) {
+                        req.destroy();
+                        finish(new Error('[gitlab] response too large'));
+                        return;
+                    }
+                    body += chunk;
+                });
+                res.on('end', function () { finish(null, body); });
+                res.on('error', function (e) { finish(e); });
+            });
+            req.on('error', function (e) { cb(e); });
+            req.setTimeout(15000, function () { req.destroy(new Error('[gitlab] timeout')); });
+        } catch (e) { cb(e); }
+    }
+    go(rawUrl);
 }
 
 // ---- OneDrive reader --------------------------------------------------------
@@ -679,14 +744,24 @@ async function githubWriteBinding(content, sha, message) {
 var memberCache = { data: null, loadedAt: 0, ok: false, error: null };
 var hash4Cache = { list: new Set(), loadedAt: 0, ok: false, error: null };
 var targeturlCache = { data: null, loadedAt: 0, ok: false, error: null };
+var saltCache = { value: null, loadedAt: 0, ok: false, error: null };
+var authDataConsistent = false;
+
+function hasConsistentAuthData() {
+    if (!memberCache.ok || !Array.isArray(memberCache.data) || !hash4Cache.ok || !saltCache.ok || !saltCache.value) return false;
+    return memberCache.data.every(function (username) {
+        return typeof username === 'string' && username.length > 0 &&
+            hash4Cache.list.has(usernameDigest(username, saltCache.value));
+    });
+}
 
 function getReadiness() {
-    var dataSourcesReady = memberCache.ok && hash4Cache.ok && targeturlCache.ok;
+    var dataSourcesReady = memberCache.ok && hash4Cache.ok && saltCache.ok && targeturlCache.ok;
     var staticAllowlistReady = _odParseStaticAllowlist(ALLOWLIST_STATIC) !== null;
     return {
         bindingReady: bindingState.ready,
         dataSourcesReady: dataSourcesReady,
-        authReady: bindingState.ready && (hash4Cache.ok || staticAllowlistReady),
+        authReady: bindingState.ready && (staticAllowlistReady || hasConsistentAuthData()),
     };
 }
 
@@ -797,10 +872,10 @@ async function loadAllAtStartup() {
         throw lastBindingError || new Error('Khong nap duoc Binding.txt tu GitHub');
     }
 
-    // 2. Load Hash4.txt from OneDrive (important for auth — log error but don't fail startup)
+    // 2. Load canonical Hash4.txt from GitLab (critical for username auth).
     try {
         var h4text = await new Promise(function (resolve, reject) {
-            fetchOneDriveText(ONEDRIVE_HASH4_URL, REMOTE_MAX_BODY, function (err, body) {
+            fetchGitLabText(GITLAB_HASH4_URL, REMOTE_MAX_BODY, function (err, body) {
                 if (err) reject(err); else resolve(body);
             });
         });
@@ -813,23 +888,46 @@ async function loadAllAtStartup() {
         console.log('[hash4] Hash4.txt → OK — da nap ' + h4set.size + ' hash');
     } catch (e) {
         hash4Cache = { list: new Set(), loadedAt: 0, ok: false, error: e.message };
-        console.error('[hash4] Hash4.txt → ERROR:', e.message);
+        console.error('[hash4] GitLab Hash4.txt → ERROR:', e.message);
     }
 
-    // 3. Load Member.txt from OneDrive (non-critical)
+    // 3. Load canonical Member.txt and Salt.txt from GitLab.
     try {
         var mtext = await new Promise(function (resolve, reject) {
-            fetchOneDriveText(ONEDRIVE_MEMBER_URL, REMOTE_MAX_BODY, function (err, body) {
+            fetchGitLabText(GITLAB_MEMBER_URL, REMOTE_MAX_BODY, function (err, body) {
                 if (err) reject(err); else resolve(body);
             });
         });
         var mdata = JSON.parse(mtext);
         if (!Array.isArray(mdata)) throw new Error('Member.txt khong phai JSON array');
         memberCache = { data: mdata, loadedAt: Date.now(), ok: true, error: null };
-        console.log('[member] Member.txt → OK — da nap ' + mdata.length + ' member');
+        console.log('[member] GitLab Member.txt → OK — da nap ' + mdata.length + ' member');
     } catch (e) {
         memberCache = { data: null, loadedAt: 0, ok: false, error: e.message };
-        console.error('[member] Member.txt → ERROR:', e.message);
+        console.error('[member] GitLab Member.txt → ERROR:', e.message);
+    }
+    try {
+        var saltText = await new Promise(function (resolve, reject) {
+            fetchGitLabText(GITLAB_SALT_URL, REMOTE_MAX_BODY, function (err, body) {
+                if (err) reject(err); else resolve(body);
+            });
+        });
+        var salt = String(saltText).replace(/^\uFEFF/, '').trim();
+        if (!salt || salt.length > 256) throw new Error('Salt.txt khong hop le');
+        saltCache = { value: salt, loadedAt: Date.now(), ok: true, error: null };
+        console.log('[salt] GitLab Salt.txt → OK');
+    } catch (e) {
+        saltCache = { value: null, loadedAt: 0, ok: false, error: e.message };
+        console.error('[salt] GitLab Salt.txt → ERROR:', e.message);
+    }
+    authDataConsistent = false;
+    if (memberCache.ok && hash4Cache.ok && saltCache.ok) {
+        authDataConsistent = hasConsistentAuthData();
+        if (!authDataConsistent) {
+            console.error('[auth] GitLab Member/Salt/Hash4 mismatch — authentication disabled');
+        } else {
+            console.log('[auth] GitLab Member/Salt/Hash4 consistency OK — ' + memberCache.data.length + ' members');
+        }
     }
 
     // 4. Load TargetUrl.txt from OneDrive (non-critical)
@@ -848,7 +946,7 @@ async function loadAllAtStartup() {
     }
 }
 
-// ---- Allowlist (from Hash4.txt OneDrive cache) ------------------------------
+// ---- Allowlist (from canonical GitLab Hash4.txt cache) ----------------------
 function fetchAllowlist(cb) {
     var now = Date.now();
 
@@ -862,7 +960,7 @@ function fetchAllowlist(cb) {
         return cb({ list: hash4Cache.list, ok: true });
     }
 
-    fetchOneDriveText(ONEDRIVE_HASH4_URL, REMOTE_MAX_BODY, function (err, text) {
+    fetchGitLabText(GITLAB_HASH4_URL, REMOTE_MAX_BODY, function (err, text) {
         if (!err) {
             try {
                 var data = JSON.parse(text);
@@ -871,15 +969,18 @@ function fetchAllowlist(cb) {
                         return typeof x === 'string' && CRYPTO_HASH_RE.test(x);
                     }));
                     hash4Cache = { list: set, loadedAt: now, ok: true, error: null };
+                    authDataConsistent = hasConsistentAuthData();
+                    if (!authDataConsistent) {
+                        hash4Cache.error = 'GitLab Member/Salt/Hash4 mismatch';
+                        console.error('[auth] refreshed GitLab Hash4 does not match Member.txt and Salt.txt');
+                        return cb({ list: new Set(), ok: false });
+                    }
                     return cb({ list: set, ok: true });
                 }
                 err = new Error('Hash4.txt khong phai JSON array');
             } catch (e) { /* fall through to stale cache */ }
         }
-        if (hash4Cache.ok) {
-            console.error('[hash4] refresh that bai, dung cache cu');
-            return cb({ list: hash4Cache.list, ok: true });
-        }
+        if (hash4Cache.ok) console.error('[hash4] GitLab refresh failed; cached allowlist retained');
         hash4Cache.error = err ? err.message : 'Hash4.txt parse failed';
         if (err) console.error('[hash4] fetch loi:', err.message);
         cb({ list: new Set(), ok: false });
@@ -1016,6 +1117,9 @@ function handleStart(req, res, body) {
     }
     if (!bindingState.ready) {
         return send(res, 503, { status: 'unavailable' });
+    }
+    if (!getReadiness().authReady) {
+        return send(res, 503, { status: 'unavailable', reason: 'auth_data_unavailable' });
     }
     fetchAllowlist(function (al) {
         if (!al.ok) return send(res, 503, { status: 'unavailable', reason: 'allowlist_unavailable' });
@@ -1180,8 +1284,9 @@ var server = http.createServer(function (req, res) {
             bindingSavedAt: bindingState.savedAt,
             bindingError: bindingState.error,
             onedrive: {
-                member:    { ok: memberCache.ok,    host: _odConfiguredHost(ONEDRIVE_MEMBER_URL), count: memberCache.data    ? memberCache.data.length : 0, error: memberCache.error },
-                hash4:     { ok: hash4Cache.ok,     host: _odConfiguredHost(ONEDRIVE_HASH4_URL), count: hash4Cache.list.size, error: hash4Cache.error },
+                member:    { ok: memberCache.ok,    host: 'gitlab.com', count: memberCache.data    ? memberCache.data.length : 0, error: memberCache.error },
+                hash4:     { ok: hash4Cache.ok,     host: 'gitlab.com', count: hash4Cache.list.size, error: hash4Cache.error },
+                salt:      { ok: saltCache.ok,      host: 'gitlab.com', error: saltCache.error },
                 targeturl: { ok: targeturlCache.ok, host: _odConfiguredHost(ONEDRIVE_TARGETURL_URL), error: targeturlCache.error },
             },
         });
@@ -1270,6 +1375,10 @@ module.exports = {
         memberCacheRef: function () { return memberCache; },
         hash4CacheRef: function () { return hash4Cache; },
         targeturlCacheRef: function () { return targeturlCache; },
+        saltCacheRef: function () { return saltCache; },
+        usernameDigest: usernameDigest,
+        fetchGitLabText: fetchGitLabText,
+        authDataConsistent: function () { return authDataConsistent; },
         normalizeBindings: normalizeBindings,
         validateShareUrl: _odValidateShareUrl,
         validateRedirectUrl: _odValidateRedirectUrl,

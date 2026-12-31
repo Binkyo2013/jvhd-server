@@ -122,6 +122,22 @@ test('static allowlist parsing distinguishes valid arrays from invalid configura
     assert.equal(internals.parseStaticAllowlist('not-json'), null);
 });
 
+test('username digest is case-insensitive and GitLab fetch rejects non-canonical sources', async () => {
+    assert.equal(internals.usernameDigest('vIp11', 'salt'), internals.usernameDigest('VIP11', 'salt'));
+    const originalGet = https.get;
+    let requestCount = 0;
+    https.get = function () { requestCount += 1; throw new Error('network request should not be made'); };
+    try {
+        const error = await new Promise((resolve) => {
+            internals.fetchGitLabText('https://evil.example/Member.txt', 1024, (err) => resolve(err));
+        });
+        assert.match(error.message, /outside the canonical JVHD project/);
+        assert.equal(requestCount, 0);
+    } finally {
+        https.get = originalGet;
+    }
+});
+
 test('valid ALLOWLIST_STATIC keeps auth ready and serves its hash without Hash4 cache', () => {
     const script = String.raw`
         (async () => {
@@ -161,6 +177,7 @@ test('health separates binding, data-source and authentication readiness; auth r
     const memberCache = internals.memberCacheRef();
     const hash4Cache = internals.hash4CacheRef();
     const targeturlCache = internals.targeturlCacheRef();
+    const saltCache = internals.saltCacheRef();
 
     bindingState.ready = true;
     bindingState.source = 'test';
@@ -177,6 +194,10 @@ test('health separates binding, data-source and authentication readiness; auth r
     hash4Cache.loadedAt = 0;
     hash4Cache.ok = false;
     hash4Cache.error = 'test allowlist unavailable';
+    saltCache.value = null;
+    saltCache.loadedAt = 0;
+    saltCache.ok = false;
+    saltCache.error = 'test salt unavailable';
     targeturlCache.data = null;
     targeturlCache.loadedAt = 0;
     targeturlCache.ok = false;
@@ -217,17 +238,35 @@ test('health separates binding, data-source and authentication readiness; auth r
     assert.equal(unavailable.status, 503);
     assert.deepEqual(await unavailable.json(), {
         status: 'unavailable',
-        reason: 'allowlist_unavailable',
+        reason: 'auth_data_unavailable',
     });
 
-    hash4Cache.list = new Set([hash]);
+    const username = 'MemberOne';
+    const salt = 'test-salt';
+    const expectedHash = internals.usernameDigest(username, salt);
+    hash4Cache.list = new Set([expectedHash]);
     hash4Cache.loadedAt = Date.now();
     hash4Cache.ok = true;
     hash4Cache.error = null;
+    memberCache.data = [username];
+    memberCache.ok = true;
+    memberCache.error = null;
+    saltCache.value = salt;
+    saltCache.loadedAt = Date.now();
+    saltCache.ok = true;
+    saltCache.error = null;
+    hash4Cache.list = new Set(['f'.repeat(64)]);
+    const inconsistent = await fetch(base + '/auth/start', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ h: expectedHash }),
+    });
+    assert.equal(inconsistent.status, 503, 'a stale Hash4 entry must fail closed');
+    hash4Cache.list = new Set([expectedHash]);
     const allowed = await fetch(base + '/auth/start', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ h: hash }),
+        body: JSON.stringify({ h: expectedHash }),
     });
     assert.equal(allowed.status, 200);
     assert.equal((await allowed.json()).status, 'bind');
@@ -239,9 +278,6 @@ test('health separates binding, data-source and authentication readiness; auth r
         authReady: true,
     });
 
-    memberCache.data = [];
-    memberCache.ok = true;
-    memberCache.error = null;
     targeturlCache.data = {};
     targeturlCache.ok = true;
     targeturlCache.error = null;
